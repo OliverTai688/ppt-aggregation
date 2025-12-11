@@ -211,14 +211,41 @@ class PptxMerger {
         const ctXml = await this.baseZip.file('[Content_Types].xml').async('string');
         this.contentTypes = new DOMParser().parseFromString(ctXml, 'text/xml');
 
+        // Get Base Slide Size
+        this.baseSlideSize = await this.getSlideSize(this.baseZip);
+        console.log('Base Slide Size:', this.baseSlideSize);
+
         // Count existing slides
         this.baseZip.folder('ppt/slides').forEach((path) => {
             if (path.match(/^slide\d+\.xml$/)) this.slideCount++;
         });
     }
 
+    async getSlideSize(zip) {
+        try {
+            const xml = await zip.file('ppt/presentation.xml').async('string');
+            const doc = new DOMParser().parseFromString(xml, 'text/xml');
+            const sldSz = doc.getElementsByTagName('p:sldSz')[0];
+            return {
+                cx: parseInt(sldSz.getAttribute('cx')),
+                cy: parseInt(sldSz.getAttribute('cy'))
+            };
+        } catch (e) {
+            console.warn('Could not determine slide size, defaulting to 16:9', e);
+            return { cx: 12192000, cy: 6858000 }; // Default to 16:9 (10 inches x 5.625 inches in EMUs)
+        }
+    }
+
     async mergeFile(file, fileIndex) {
         const zip = await JSZip.loadAsync(file);
+        const sourceSlideSize = await this.getSlideSize(zip);
+        console.log(`File ${fileIndex} Slide Size:`, sourceSlideSize);
+
+        // Calculate scale factors
+        const scaleX = this.baseSlideSize.cx / sourceSlideSize.cx;
+        const scaleY = this.baseSlideSize.cy / sourceSlideSize.cy;
+        // Consider scaling if aspect ratio changes significantly or size is different
+        const needsScaling = Math.abs(scaleX - 1) > 0.01 || Math.abs(scaleY - 1) > 0.01;
 
         // Get slides
         const slides = [];
@@ -242,6 +269,11 @@ class PptxMerger {
             // 1. Import Slide XML
             let slideXml = await slide.file.async('string');
 
+            // Apply scaling if needed
+            if (needsScaling) {
+                slideXml = this.scaleSlideContent(slideXml, sourceSlideSize, this.baseSlideSize);
+            }
+
             // 2. Process Slide Relationships (Layouts, Media, etc.)
             const relPath = `ppt/slides/_rels/${slide.path}.rels`;
             const relFile = zip.file(relPath);
@@ -255,6 +287,72 @@ class PptxMerger {
             this.baseZip.file(newSlideName, slideXml);
             this.addContentType(`/ppt/slides/slide${this.slideCount}.xml`, 'application/vnd.openxmlformats-officedocument.presentationml.slide+xml');
         }
+    }
+
+    scaleSlideContent(xml, sourceSize, baseSize) {
+        const parser = new DOMParser();
+        const doc = parser.parseFromString(xml, 'text/xml');
+        const spTree = doc.getElementsByTagName('p:spTree')[0];
+
+        if (!spTree) return xml;
+
+        // Find the last property element to know where to insert the group
+        // Usually p:nvGrpSpPr then p:grpSpPr
+        let insertAfterNode = null;
+        for (let i = 0; i < spTree.childNodes.length; i++) {
+            const node = spTree.childNodes[i];
+            if (node.nodeName === 'p:grpSpPr' || node.nodeName === 'p:nvGrpSpPr') {
+                insertAfterNode = node;
+            }
+        }
+
+        // Collect all shapes to be grouped
+        const shapesToGroup = [];
+        let currentNode = insertAfterNode ? insertAfterNode.nextSibling : spTree.firstChild;
+
+        while (currentNode) {
+            const nextNode = currentNode.nextSibling;
+            // Only group actual shape elements, not comments or text nodes
+            if (currentNode.nodeType === 1) { // Node.ELEMENT_NODE
+                shapesToGroup.push(currentNode);
+            }
+            currentNode = nextNode;
+        }
+
+        if (shapesToGroup.length === 0) return xml;
+
+        // Create Group Shape
+        const grpSp = doc.createElement('p:grpSp');
+
+        // Group Properties
+        const nvGrpSpPr = doc.createElement('p:nvGrpSpPr');
+        nvGrpSpPr.innerHTML = `
+            <p:cNvPr id="9999" name="ScaledGroup"/>
+            <p:cNvGrpSpPr/>
+            <p:nvPr/>
+        `;
+        grpSp.appendChild(nvGrpSpPr);
+
+        const grpSpPr = doc.createElement('p:grpSpPr');
+        grpSpPr.innerHTML = `
+            <a:xfrm>
+                <a:off x="0" y="0"/>
+                <a:ext cx="${baseSize.cx}" cy="${baseSize.cy}"/>
+                <a:chOff x="0" y="0"/>
+                <a:chExt cx="${sourceSize.cx}" cy="${sourceSize.cy}"/>
+            </a:xfrm>
+        `;
+        grpSp.appendChild(grpSpPr);
+
+        // Move shapes into group
+        shapesToGroup.forEach(shape => {
+            spTree.removeChild(shape);
+            grpSp.appendChild(shape);
+        });
+
+        spTree.appendChild(grpSp);
+
+        return new XMLSerializer().serializeToString(doc);
     }
 
     async processRelationships(zip, relXml, fileIndex, currentDir) {
